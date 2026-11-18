@@ -91,19 +91,25 @@ trap {
 # A minimized window builds no rows, so a run restores it without focus and minimizes it again on every way out.
 function Restore-Window { if ($script:minimizedWindow) { [void][PhoneTexts.Native]::ShowWindow($script:minimizedWindow, 7); $script:minimizedWindow = $null } }
 function Fail([string]$message) {
+  if ($script:inRestore) { throw $message }
   if ($script:addingChips) { $script:addingChips = $false; try { Remove-Chips; Clear-To } catch { } }
   if ($script:composed -and -not (Clear-Compose)) { $message += " The message box could not be emptied, so empty it in Phone Link before anything else is sent." }
   if ($Command -eq 'send') {
     # A send that splits its pictures across messages says what went out, what may have, and what did not.
-    $unsent = @(if ($script:queue) { $script:queue | ForEach-Object { [IO.Path]::GetFileName($_) } })
+    $unsent = @(@(if (-not $script:sendPressed -and $script:stagedNow) { $script:stagedNow }) + @(if ($script:queue) { $script:queue }) | ForEach-Object { [IO.Path]::GetFileName($_) })
     if ($script:sentParts.Count -or ($script:sendPressed -and $unsent.Count)) {
       if ($script:sentParts.Count) { $message += " Sent: $($script:sentParts -join '; ')." }
       if ($script:sendPressed) { $message += " May have been sent: $($script:currentParts -join ', ')." }
       if ($unsent.Count) { $message += " Not sent: $($unsent -join ', ')." }
     }
-    elseif (-not $script:sendPressed -and $message -notmatch 'Nothing was sent') { $message += ' Nothing was sent.' }
+    elseif (-not $script:sendPressed -and $message -notmatch 'Nothing was sent') {
+      # The note goes on the error's first line, after its first sentence when a list of candidates follows.
+      $cut = $message.IndexOf("`n")
+      if ($cut -lt 0) { $message += ' Nothing was sent.' }
+      else { $dot = $message.IndexOf('. '); if ($dot -lt 0 -or $dot -gt $cut) { $dot = $cut - 1 }; $message = $message.Insert($dot + 1, ' Nothing was sent.') }
+    }
   }
-  if ($script:returnTo) { $back = $script:returnTo; $script:returnTo = $null; try { [void](Open-Conversation $back) } catch { } }
+  if ($script:returnTo) { $back = $script:returnTo; $script:returnTo = $null; $script:inRestore = $true; try { [void](Open-Conversation $back) } catch { }; $script:inRestore = $false }
   Restore-Window
   # Written past the pipeline, so a failure inside a function whose output is captured still prints.
   [Console]::Out.WriteLine("error: $message")
@@ -248,7 +254,10 @@ if ($Command -eq 'send') {
 }
 $outDir = $pictureDir
 if ($given.ContainsKey('Out')) {
-  $outDir = [IO.Path]::GetFullPath((Join-Path (Get-Location).ProviderPath $given['Out'].Trim()))
+  $outDir = $given['Out'].Trim()
+  if (-not $outDir) { Fail '-Out needs a folder.' }
+  if (-not [IO.Path]::IsPathRooted($outDir)) { $outDir = Join-Path (Get-Location).ProviderPath $outDir }
+  $outDir = [IO.Path]::GetFullPath($outDir)
   if (Test-Path -LiteralPath $outDir -PathType Leaf) { Fail "-Out `"$($given['Out'])`" is a file, not a folder." }
 }
 
@@ -384,10 +393,11 @@ function Get-Conversations([string[]]$stops) {
 
 # A name with digits also fits the end of a number, from 3 digits for reading and from 7 for sending.
 $minDigits = if ($Command -eq 'send') { 7 } else { 3 }
-# A name written in digits alone fits only a number that ends with them, and a contact's name looked up from a number fits only itself.
-$script:exactNames = New-Set
+# A name written in digits alone fits only a number that ends with them, and a contact's name looked up from a number, which carries
+# a leading marker, fits only itself.
+$exactMark = [string][char]1
 function Test-Person([string]$name, [string]$person) {
-  if ($script:exactNames.ContainsKey($name)) { return $person -eq $name }
+  if ($name.StartsWith($exactMark)) { return $person -ceq $name.Substring(1) }
   $d = Get-Digits $name
   if ($d -and $name -notmatch '\p{L}') { return ($d.Length -ge $minDigits -and (Get-Digits $person).EndsWith($d)) }
   $person.IndexOf($name, [StringComparison]::OrdinalIgnoreCase) -ge 0
@@ -577,7 +587,7 @@ function Resolve-Numbers([string[]]$names) {
     if ((Test-Number $n) -and -not @($script:conversations | Where-Object { $_.People | Where-Object { Test-Person $n $_ } }).Count) {
       $who = @(Find-Contacts $n | ForEach-Object { $_.Name } | Select-Object -Unique)
       if ($who.Count -gt 1) { Fail ("`"$n`" is a number of $($who.Count) contacts:`n  " + ($who -join "`n  ")) }
-      if ($who.Count) { $script:exactNames[$who[0]] = $true; $who[0] } else { $n }
+      if ($who.Count) { $exactMark + $who[0] } else { $n }
     } else { $n }
   }
 }
@@ -717,7 +727,12 @@ if ($Command -eq 'contact') {
       $fits = @(Find-Contacts $q)
       if (-not $fits.Count) { Restore-View; Fail "no contact in Phone Link matches `"$q`"." }
       # A number finds the contact it belongs to, and that contact's other numbers come from looking up its name.
-      if (Test-Number $q) { foreach ($name in @($fits | ForEach-Object { $_.Name } | Select-Object -Unique)) { @(Find-Contacts $name) | Where-Object { $_.Name -eq $name } } }
+      if (Test-Number $q) {
+        foreach ($name in @($fits | ForEach-Object { $_.Name } | Select-Object -Unique)) {
+          $all = @(Find-Contacts $name | Where-Object { $_.Name -ceq $name })
+          if ($all.Count) { $all } else { $fits | Where-Object { $_.Name -ceq $name } }
+        }
+      }
       else { $fits }
     })
   Restore-View
@@ -812,7 +827,7 @@ if ($Command -eq 'picture') {
   $paneScroll = Pattern $pane ([System.Windows.Automation.ScrollPattern])
   if ($paneScroll.Current.VerticallyScrollable) { $paneScroll.SetScrollPercent(-1, $hit.Row.At) }
   $item = Wait-Step {
-    foreach ($r in $pane.FindAll($Scope::Children, $All)) { $label = Remove-Marks $r.Current.Name; if ($label.StartsWith('Message from ') -and (Get-RowKey $r $label) -eq $hit.Row.Key) { return $r } }
+    foreach ($r in $pane.FindAll($Scope::Children, $All)) { $label = Remove-Marks $r.Current.Name; if ($label.StartsWith('Message from ') -and (Get-RowKey $r $label) -ceq $hit.Row.Key) { return $r } }
   } 3 'show the message with the picture again'
   $images = @(Get-AttachmentItems $item | Where-Object { $_.FindFirst($Scope::Subtree, $imageCond) })
   if ($hit.Index -ge $images.Count) { Fail "the message with picture $pictureId changed in Phone Link while it was being found. Run again." }
@@ -920,12 +935,13 @@ if ($Command -eq 'send') {
     $suggestBox = $win.FindFirst($Scope::Descendants, (ById 'ContactSuggestionsBox'))
     $script:addingChips = $true
     $chosen = 0
+    $byNumber = @()
     foreach ($name in $names) {
       $digits = Get-Digits $name
       $isNumber = Test-Number $name
       $fits = @(Read-Suggestions $name | Where-Object { (Get-Digits $_.Number).Length -ge 7 -and (Test-ContactFits $_ $name) })
       $expect = $null
-      if ($fits.Count -eq 1) { $expect = $fits[0].Name; (Pattern $fits[0].Item ([System.Windows.Automation.InvokePattern])).Invoke() }
+      if ($fits.Count -eq 1) { $expect = $fits[0].Name; if ($isNumber) { $byNumber += $expect }; (Pattern $fits[0].Item ([System.Windows.Automation.InvokePattern])).Invoke() }
       elseif ($fits.Count -gt 1) {
         Fail ("`"$name`" fits $($fits.Count) contacts. Pass the number instead:`n  " + (($fits | ForEach-Object { "$($_.Name), $($_.Number)" }) -join "`n  "))
       } elseif ($isNumber) {
@@ -951,6 +967,11 @@ if ($Command -eq 'send') {
     $existing = @($script:conversations | Where-Object { (@($_.People | Sort-Object) -join "`n") -ceq ($chips -join "`n") })
     if ($existing.Count -gt 1) { Fail ("`"$heading`" has $($existing.Count) conversations. Pass one as threads prints it:`n  " + (($existing | ForEach-Object { $_.Label }) -join "`n  ")) }
     if ($existing.Count) {
+      # That conversation may be with another of a contact's numbers, so a contact named by a number must have only that one.
+      foreach ($who in $byNumber) {
+        $numbers = @(Read-Suggestions $who | Where-Object { $_.Name -ceq $who })
+        if ($numbers.Count -gt 1) { Fail "`"$who`" has $($numbers.Count) numbers and a conversation in Phone Link, which a new message turns into, so the number given may not be the one it uses. Send by the name to use that conversation, or send from the phone." }
+      }
       Remove-Chips; Clear-To
       $script:addingChips = $false
       $target = $existing[0]
@@ -976,6 +997,7 @@ if ($Command -eq 'send') {
     if (-not $first -and ((Get-BoxText) -or @(Get-Staged).Count -or -not (Test-Recipients))) { Fail 'the conversation or its message box changed in Phone Link between messages.' }
     $script:composed = $true
     $staged = New-Object System.Collections.Generic.List[string]
+    $script:stagedNow = $staged
     while ($queue.Count) {
       $file = $queue[0]
       $attachButton = $win.FindFirst($Scope::Descendants, (ById 'AttachImageButton'))
