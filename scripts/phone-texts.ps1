@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-Reads and sends the paired phone's texts through the Phone Link window with Windows UI Automation.
+Reads and sends the paired phone's texts, saves texted pictures, and looks up contacts through the Phone Link window
+with Windows UI Automation.
 
 .DESCRIPTION
 Commands:
@@ -44,7 +45,7 @@ Options:
   -Draft                 send: leave the message in Phone Link's message box, unsent, and
                          bring the window forward for the user to press Send.
   -Out <folder>          picture: save into this folder instead of the phone-link folder in the
-                         system temp folder, where saved pictures are deleted after a day.
+                         user's temp folder, where saved pictures are deleted after a day.
   -Json                  threads, read, contact: one JSON object per line.
 
 A list option takes the names or paths after it until the next option, and a single
@@ -61,7 +62,7 @@ never send. send types and presses buttons through UI Automation, with no keystr
 powershell -NoProfile -ExecutionPolicy Bypass -File phone-texts.ps1 threads -With "Alex Doe"
 powershell -NoProfile -ExecutionPolicy Bypass -File phone-texts.ps1 read "Alex Doe" "Alex Doe, Sam Roe" -Since 2026-01-05
 powershell -NoProfile -ExecutionPolicy Bypass -File phone-texts.ps1 send "Alex Doe" -Text "On my way"
-powershell -NoProfile -ExecutionPolicy Bypass -File phone-texts.ps1 picture "Alex Doe" 20260105-1432-1
+powershell -NoProfile -ExecutionPolicy Bypass -File phone-texts.ps1 picture "Alex Doe" 20260105-1432-1-3fa0
 powershell -NoProfile -ExecutionPolicy Bypass -File phone-texts.ps1 contact "Alex Doe"
 #>
 $ErrorActionPreference = 'Stop'
@@ -71,15 +72,18 @@ $script:composed = $false
 $script:sendPressed = $false
 $script:addingChips = $false
 $script:sentParts = @()
-$script:unsentParts = @()
+$script:currentParts = @()
+$script:queue = $null
+$script:composedHere = $false
 $script:returnTo = $null
 $Command = ''
 # Any error the script did not foresee still ends in one error line, with the box emptied, and after Send with the warning that it may have gone out.
 # UI Automation reports a control that turned off or went away as a bare "Unrecognized error", so those two are named.
 trap {
   $e = $_.Exception
-  $what = if ($e.GetType().Name -eq 'ElementNotEnabledException') { 'a Phone Link control was off when the script pressed it' }
-  elseif ($e.GetType().Name -eq 'ElementNotAvailableException') { 'part of the Phone Link window went away while the script used it, as the window changed' }
+  $kinds = @(for ($x = $e; $x; $x = $x.InnerException) { $x.GetType().Name })
+  $what = if ($kinds -contains 'ElementNotEnabledException') { 'a Phone Link control was off when the script pressed it' }
+  elseif ($kinds -contains 'ElementNotAvailableException') { 'part of the Phone Link window went away while the script used it, as the window changed' }
   else { $e.Message.Trim().TrimEnd('.') }
   if ($script:sendPressed) { Fail "after Send was pressed: $what. The message may have been sent. $($script:check)" }
   Fail "$what."
@@ -87,11 +91,16 @@ trap {
 # A minimized window builds no rows, so a run restores it without focus and minimizes it again on every way out.
 function Restore-Window { if ($script:minimizedWindow) { [void][PhoneTexts.Native]::ShowWindow($script:minimizedWindow, 7); $script:minimizedWindow = $null } }
 function Fail([string]$message) {
-  if ($script:addingChips) { $script:addingChips = $false; try { Remove-Chips; (Pattern (Get-Input) ([System.Windows.Automation.ValuePattern])).SetValue('') } catch { } }
+  if ($script:addingChips) { $script:addingChips = $false; try { Remove-Chips; Clear-To } catch { } }
   if ($script:composed -and -not (Clear-Compose)) { $message += " The message box could not be emptied, so empty it in Phone Link before anything else is sent." }
   if ($Command -eq 'send') {
-    # A send that splits its pictures across messages says which messages went out before this one failed.
-    if ($script:sentParts.Count) { $message += " Already sent: $($script:sentParts -join '; '). Not sent: $($script:unsentParts -join ', ')." }
+    # A send that splits its pictures across messages says what went out, what may have, and what did not.
+    $unsent = @(if ($script:queue) { $script:queue | ForEach-Object { [IO.Path]::GetFileName($_) } })
+    if ($script:sentParts.Count -or ($script:sendPressed -and $unsent.Count)) {
+      if ($script:sentParts.Count) { $message += " Sent: $($script:sentParts -join '; ')." }
+      if ($script:sendPressed) { $message += " May have been sent: $($script:currentParts -join ', ')." }
+      if ($unsent.Count) { $message += " Not sent: $($unsent -join ', ')." }
+    }
     elseif (-not $script:sendPressed -and $message -notmatch 'Nothing was sent') { $message += ' Nothing was sent.' }
   }
   if ($script:returnTo) { $back = $script:returnTo; $script:returnTo = $null; try { [void](Open-Conversation $back) } catch { } }
@@ -132,7 +141,8 @@ for (; $k -lt $tokens.Count; $k++) {
     $into = $null
     if ($switchOptions -contains $name) { $given[$name] = $true }
     elseif ($valueOptions -contains $name) {
-      if ($k + 1 -ge $tokens.Count) { Fail "-$name needs a value." }
+      # An option name where the value belongs means the value was left out, so -Text -Draft never sends the word -Draft.
+      if ($k + 1 -ge $tokens.Count -or ($tokens[$k + 1] -match '^-([A-Za-z]+)$' -and @($listOptions + $valueOptions + $switchOptions) -contains $Matches[1])) { Fail "-$name needs a value." }
       $k++; $given[$name] = $tokens[$k]
     } else { $given[$name] = New-Object System.Collections.Generic.List[string]; $into = $given[$name] }
   } elseif ($null -ne $into) { $into.Add($t) }
@@ -173,8 +183,11 @@ switch ($Command) {
   'picture' {
     if ($positional.Count -lt 2) { Fail 'picture needs a conversation and the id read printed, as in [image <id>].' }
     $pictureId = $positional[$positional.Count - 1].Trim()
-    if ($pictureId -notmatch '^(?:image )?(?<day>\d{8})-(?<time>\d{4})-(?<n>\d+)$') { Fail "`"$pictureId`" is not a picture id. read prints each picture as [image <id>], such as [image 20260105-1432-1]." }
-    $pictureId = "$($Matches['day'])-$($Matches['time'])-$($Matches['n'])"
+    $day = [datetime]::MinValue
+    if ($pictureId -notmatch '^\[?(?:image )?(?<id>(?<when>\d{8}-\d{4})-\d+-[0-9a-f]{4})\]?$' -or -not [datetime]::TryParseExact($Matches['when'], 'yyyyMMdd-HHmm', [Globalization.CultureInfo]::InvariantCulture, 'None', [ref]$day)) {
+      Fail "`"$pictureId`" is not a picture id. read prints each picture as [image <id>], such as [image 20260105-1432-1-3fa0]."
+    }
+    $pictureId = $Matches['id']
     $positional.RemoveAt($positional.Count - 1)
   }
 }
@@ -189,7 +202,7 @@ if (-not $userTemp -or -not (Test-Path -LiteralPath $userTemp)) { $userTemp = [I
 $pictureDir = Join-Path $userTemp 'phone-link'
 try {
   if (Test-Path -LiteralPath $pictureDir) {
-    Get-ChildItem -LiteralPath $pictureDir -File -Filter '*.png' | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-1) } | Remove-Item -Force
+    Get-ChildItem -LiteralPath $pictureDir -File -Filter '*.png' | Where-Object { $_.Name -match ' \d{8}-\d{4}-\d+-[0-9a-f]{4}( \(\d+\))?\.png$' -and $_.LastWriteTime -lt (Get-Date).AddDays(-1) } | Remove-Item -Force
   }
 } catch { }
 
@@ -235,9 +248,8 @@ if ($Command -eq 'send') {
 }
 $outDir = $pictureDir
 if ($given.ContainsKey('Out')) {
-  $outDir = $given['Out'].Trim()
-  if ($outDir -notmatch '^([A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)') { Fail "-Out `"$outDir`" is not a full path." }
-  if (Test-Path -LiteralPath $outDir -PathType Leaf) { Fail "-Out `"$outDir`" is a file, not a folder." }
+  $outDir = [IO.Path]::GetFullPath((Join-Path (Get-Location).ProviderPath $given['Out'].Trim()))
+  if (Test-Path -LiteralPath $outDir -PathType Leaf) { Fail "-Out `"$($given['Out'])`" is a file, not a folder." }
 }
 
 function Use-Native {
@@ -257,7 +269,7 @@ public delegate bool EnumProc(System.IntPtr h, System.IntPtr l);
 public static extern System.IntPtr SendText(System.IntPtr h, uint m, System.IntPtr w, string l, uint flags, uint ms, out System.IntPtr result);
 [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW")]
 public static extern System.IntPtr ReadText(System.IntPtr h, uint m, System.IntPtr w, System.Text.StringBuilder l, uint flags, uint ms, out System.IntPtr result);
-[DllImport("user32.dll")] public static extern System.IntPtr SetProcessDpiAwarenessContext(System.IntPtr value);
+[DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(System.IntPtr value);
 [DllImport("user32.dll")] public static extern bool PrintWindow(System.IntPtr h, System.IntPtr hdc, uint flags);
 [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
 [DllImport("user32.dll")] public static extern bool GetWindowRect(System.IntPtr h, out RECT r);
@@ -280,15 +292,18 @@ $itemCond = Cond $AE::ControlTypeProperty $CT::ListItem
 $prefix = 'Conversation with '
 
 # Every label carries invisible direction marks around names, dates, and times.
-function Clean([string]$s) { if ($null -eq $s) { '' } else { $s -replace '\p{Cf}', '' } }
+function Remove-Marks([string]$s) { if ($null -eq $s) { '' } else { $s -replace '\p{Cf}', '' } }
 function Get-Digits([string]$s) { $s -replace '\D', '' }
+# A set keyed by exact text, since @{} ignores case and would merge "OK" with "ok".
+function New-Set { , (New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)) }
 # A number is 7 or more digits written with nothing but phone number punctuation.
 function Test-Number([string]$s) { $d = Get-Digits $s; $d.Length -ge 7 -and $d.Length -eq ($s -replace '[\s()+.-]', '').Length }
 # Waits for a condition, checking it every 50 milliseconds for up to a number of seconds, and returns its last result.
 function Wait-For([scriptblock]$test, [double]$seconds) {
   $until = (Get-Date).AddSeconds($seconds)
   do { $r = & $test; if ($r) { return $r }; Start-Sleep -Milliseconds 50 } while ((Get-Date) -lt $until)
-  & $test
+  $r = & $test
+  return $r
 }
 # The same, failing with the step it waited on when the time runs out, since a slow computer or Phone Link is the usual cause.
 function Wait-Step([scriptblock]$test, [double]$seconds, [string]$step) {
@@ -316,37 +331,50 @@ $list = Wait-For { Find-List } $(if ($opened) { 15 } elseif ($script:minimizedWi
 if (-not $list) { Fail 'the Phone Link window shows no conversation list. Open Messages in Phone Link and run again.' }
 $listScroll = Pattern $list ([System.Windows.Automation.ScrollPattern])
 
-function Get-Participants([string]$label) { ((Clean $label).Substring($prefix.Length) -split '\. (Unread messages|Message preview)\.')[0] }
+function Get-Participants([string]$label) { ((Remove-Marks $label).Substring($prefix.Length) -split '\. (Unread messages|Message preview)\.')[0] }
 # Rows are built as the list scrolls, which happens before SetScrollPercent returns, so each step is read at once.
 function Set-ListPercent([double]$at) { if ([math]::Abs($listScroll.Current.VerticalScrollPercent - $at) -gt 0.01) { $listScroll.SetScrollPercent(-1, $at) } }
 
-# The list builds only the rows near the view, so it is walked from top to bottom, keyed by each row's whole label,
-# so two conversations with the same participants stay two. The second of them prints as "<participants> #2".
+# The list builds only the rows near the view, so it is walked from top to bottom. Each row is kept by its position in the list,
+# and a later sight of a position replaces an earlier one, so a conversation that moves to the top as a message arrives is not
+# counted twice, and two conversations with the same participants stay two. The second of them prints as "<participants> #2".
 # The walk stops once every label in $stops has been seen.
 function Get-Conversations([string[]]$stops) {
-  $found = New-Object System.Collections.Generic.List[object]
-  $keys = @{}; $counts = @{}; $labels = @{}
+  $slots = @{}
+  $loose = New-Object System.Collections.Generic.List[object]
+  $looseKeys = New-Set
+  $seenWho = New-Set
+  $bases = @($stops | ForEach-Object { $_ -replace ' #\d+$', '' })
   $step = [math]::Max(1.0, $listScroll.Current.VerticalViewSize * 0.5)
   $at = 0.0
   while ($true) {
     if ($listScroll.Current.VerticallyScrollable) { Set-ListPercent ([math]::Min(100.0, $at)) }
-    $new = @(foreach ($row in $list.FindAll($Scope::Descendants, $itemCond)) {
-        $label = Clean $row.Current.Name
-        if (-not $label.StartsWith($prefix)) { continue }
-        $key = $label.Replace('. Unread messages.', '.')
-        if ($keys.ContainsKey($key)) { continue }
-        $keys[$key] = $true
-        [pscustomobject]@{ Label = $label; Key = $key; Top = $row.Current.BoundingRectangle.Top }
-      })
-    foreach ($r in @($new | Sort-Object Top)) {
-      $who = Get-Participants $r.Label
-      $n = 1 + [int]$counts[$who]; $counts[$who] = $n
-      $name = if ($n -gt 1) { "$who #$n" } else { $who }
-      $labels[$name] = $true
-      $found.Add([pscustomobject]@{ Label = $name; Participants = $who; People = @($who -split ', '); Unread = $r.Label.Contains('. Unread messages.'); Key = $r.Key; At = [math]::Min(100.0, $at); Same = 0 })
+    foreach ($row in $list.FindAll($Scope::Descendants, $itemCond)) {
+      $label = Remove-Marks $row.Current.Name
+      if (-not $label.StartsWith($prefix)) { continue }
+      $r = [pscustomobject]@{ Label = $label; Key = $label.Replace('. Unread messages.', '.'); At = [math]::Min(100.0, $at) }
+      $seenWho[(Get-Participants $label)] = $true
+      $pos = [int]$row.GetCurrentPropertyValue($AE::PositionInSetProperty)
+      if ($pos -gt 0) { $slots[$pos] = $r }
+      elseif (-not $looseKeys.ContainsKey($r.Key)) { $looseKeys[$r.Key] = $true; $loose.Add($r) }
     }
-    if ($stops.Count -and -not @($stops | Where-Object { -not $labels.ContainsKey($_) }).Count) { break }
-    if (-not $listScroll.Current.VerticallyScrollable -or $at -ge 100.0) { break }
+    $done = -not $listScroll.Current.VerticallyScrollable -or $at -ge 100.0
+    # Names are worked out from the positions at the end of the walk, or after each step when the walk may stop early.
+    if ($done -or ($bases.Count -and -not @($bases | Where-Object { -not $seenWho.ContainsKey($_) }).Count)) {
+      $found = New-Object System.Collections.Generic.List[object]
+      $counts = New-Set; $labels = New-Set
+      $rows = New-Object System.Collections.Generic.List[object]
+      foreach ($pos in @($slots.Keys | Sort-Object)) { $rows.Add($slots[$pos]) }
+      foreach ($r in $loose) { $rows.Add($r) }
+      foreach ($r in $rows) {
+        $who = Get-Participants $r.Label
+        $n = 1 + [int]$counts[$who]; $counts[$who] = $n
+        $name = if ($n -gt 1) { "$who #$n" } else { $who }
+        $labels[$name] = $true
+        $found.Add([pscustomobject]@{ Label = $name; Participants = $who; People = @($who -split ', '); Unread = $r.Label.Contains('. Unread messages.'); Key = $r.Key; At = $r.At; Same = 0 })
+      }
+      if ($done -or -not @($stops | Where-Object { -not $labels.ContainsKey($_) }).Count) { break }
+    }
     $at += $step
   }
   if ($listScroll.Current.VerticallyScrollable) { Set-ListPercent 0 }
@@ -356,10 +384,13 @@ function Get-Conversations([string[]]$stops) {
 
 # A name with digits also fits the end of a number, from 3 digits for reading and from 7 for sending.
 $minDigits = if ($Command -eq 'send') { 7 } else { 3 }
+# A name written in digits alone fits only a number that ends with them, and a contact's name looked up from a number fits only itself.
+$script:exactNames = New-Set
 function Test-Person([string]$name, [string]$person) {
-  if ($person.IndexOf($name, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+  if ($script:exactNames.ContainsKey($name)) { return $person -eq $name }
   $d = Get-Digits $name
-  return ($d.Length -ge $minDigits -and (Get-Digits $person).EndsWith($d))
+  if ($d -and $name -notmatch '\p{L}') { return ($d.Length -ge $minDigits -and (Get-Digits $person).EndsWith($d)) }
+  $person.IndexOf($name, [StringComparison]::OrdinalIgnoreCase) -ge 0
 }
 function Test-Includes($conversation, [string[]]$names) {
   foreach ($n in $names) { if (-not ($conversation.People | Where-Object { Test-Person $n $_ })) { return $false } }
@@ -401,7 +432,7 @@ function Get-Input { $win.FindFirst($Scope::Descendants, (ById 'InputTextBox')) 
 # The label is "Send a message from <SIM>, Conversation with <participants>." and, once images are staged,
 # ", <n> attachment(s) added , <file names>". Only the conversation part is compared, never the file names.
 $inputLabelRx = [regex]'^Send a message from [^,]*, (?<who>(?:New c|C)onversation with .*?\.)(?:, \d+ attachments? added\b.*)?$'
-function Get-InputConversation($i) { $m = $inputLabelRx.Match((Clean $i.Current.Name)); if ($m.Success) { $m.Groups['who'].Value } }
+function Get-InputConversation($i) { $m = $inputLabelRx.Match((Remove-Marks $i.Current.Name)); if ($m.Success) { $m.Groups['who'].Value } }
 function Get-ConversationInput($conversation) {
   $i = Get-Input
   if ($i -and (Get-InputConversation $i) -eq "Conversation with $($conversation.Participants).") { $i }
@@ -411,32 +442,37 @@ function Get-MessagePane { $p = $win.FindFirst($Scope::Descendants, $messageCond
 
 # Selects a conversation's row and waits until the window shows it. Returns nothing when the row is not where the walk saw it.
 function Select-Conversation($conversation) {
-  # Another conversation with the same participants shows the same message box label, so that label proves nothing for it.
-  if ($conversation.Same -le 1) { $box = Get-ConversationInput $conversation; if ($box) { return $box } }
-  $old = @{}
-  $p = Get-MessagePane; if ($p) { foreach ($item in $p.FindAll($Scope::Children, $All)) { $old[(Clean $item.Current.Name)] = $true } }
   if ($listScroll.Current.VerticallyScrollable) { Set-ListPercent $conversation.At }
   $row = Wait-For {
     foreach ($r in $list.FindAll($Scope::Descendants, $itemCond)) {
-      $label = Clean $r.Current.Name
+      $label = Remove-Marks $r.Current.Name
       if (-not $label.StartsWith($prefix)) { continue }
       if ($label.Replace('. Unread messages.', '.') -eq $conversation.Key -or ($conversation.Same -le 1 -and (Get-Participants $label) -eq $conversation.Participants)) { return $r }
     }
   } 1
   if (-not $row) { return }
-  (Pattern $row ([System.Windows.Automation.SelectionItemPattern])).Select()
+  # The list's selected row is the conversation the window shows. The message box label alone cannot tell apart two conversations
+  # with the same participants.
+  $selection = Pattern $row ([System.Windows.Automation.SelectionItemPattern])
+  if ($selection.Current.IsSelected) {
+    $box = Get-ConversationInput $conversation
+    if ($box) { if ($listScroll.Current.VerticallyScrollable) { Set-ListPercent 0 }; return $box }
+  }
+  $old = New-Set
+  $p = Get-MessagePane; if ($p) { foreach ($item in $p.FindAll($Scope::Children, $All)) { $old[(Remove-Marks $item.Current.Name)] = $true } }
+  # A row that is selected while another view shows, such as a new message, opens again when invoked.
+  if ($selection.Current.IsSelected) { (Pattern $row ([System.Windows.Automation.InvokePattern])).Invoke() } else { $selection.Select() }
   if ($listScroll.Current.VerticallyScrollable) { Set-ListPercent 0 }
   # The message box is labeled "Send a message from <SIM>, Conversation with <participants>.", then any attachments,
   # so it tells when the window has switched, before anything is read from or typed into the conversation.
   $box = Wait-Step { Get-ConversationInput $conversation } 8 'switch to the conversation'
   # The pane has switched once it shows a message the previous conversation did not. Two conversations can share a message,
-  # such as one text sent to both in the same minute, so one shared message does not hold the switch up. When every message
-  # still matches after the wait, the two show the same messages, and reading either reads the same thing.
+  # such as one text sent to both in the same minute, so one shared message does not hold the switch up.
   if ($old.Count) {
-    [void](Wait-For {
+    [void](Wait-Step {
         $p = Get-MessagePane
-        if ($p) { @($p.FindAll($Scope::Children, $All) | ForEach-Object { Clean $_.Current.Name } | Where-Object { $_.StartsWith('Message from ') -and -not $old.ContainsKey($_) }).Count }
-      } 8)
+        if ($p) { @($p.FindAll($Scope::Children, $All) | ForEach-Object { Remove-Marks $_.Current.Name } | Where-Object { $_.StartsWith('Message from ') -and -not $old.ContainsKey($_) }).Count }
+      } 8 "show the conversation's messages")
   }
   $box
 }
@@ -445,7 +481,10 @@ function Open-Conversation($conversation) {
   for ($try = 0; $try -lt 3; $try++) {
     $box = Select-Conversation $conversation
     if ($box) { return $box }
-    $again = @((Get-Conversations @($conversation.Label)) | Where-Object { $_.Label -eq $conversation.Label })
+    if ($try -eq 2) { break }
+    # Found again by its whole row label, or by its printed name when a new message changed the label.
+    $walked = @(Get-Conversations @($conversation.Label))
+    $again = @(@($walked | Where-Object { $_.Key -eq $conversation.Key }) + @($walked | Where-Object { $_.Label -eq $conversation.Label }))
     if (-not $again.Count) { Fail "the conversation `"$($conversation.Label)`" left the list while it was being found. Run threads to see the conversations." }
     $conversation = $again[0]
   }
@@ -455,7 +494,7 @@ function Open-Conversation($conversation) {
 # A new message shows each recipient as a chip with a remove button.
 function Get-Chips {
   $c = $win.FindFirst($Scope::Descendants, (ById 'ContactsScrollViewer'))
-  if ($c) { $c.FindAll($Scope::Descendants, (ById 'RemoveButton')) | ForEach-Object { (Clean $_.Current.Name) -replace '^Remove recipient ', '' -replace ' - \d+ of \d+$', '' } }
+  if ($c) { $c.FindAll($Scope::Descendants, (ById 'RemoveButton')) | ForEach-Object { (Remove-Marks $_.Current.Name) -replace '^Remove recipient ', '' -replace ' - \d+ of \d+$', '' } }
 }
 # A new message that fails while its recipients go in loses the recipients it was given.
 function Remove-Chips {
@@ -468,55 +507,64 @@ function Remove-Chips {
     [void](Wait-For { @(Get-Chips).Count -lt $before } 2)
   }
 }
-# Phone Link's new message lists contacts as the To box is filled in, each row showing a contact's name and then one of its numbers with its kind.
-# The lookup empties the To box when it is done, and touches nothing when a new message holds recipients or text the user put there.
+function Get-To { $b = $win.FindFirst($Scope::Descendants, (ById 'ContactSuggestionsBox')); if ($b) { $b.FindFirst($Scope::Descendants, (Cond $AE::ControlTypeProperty $CT::Edit)) } }
+function Clear-To { $t = Get-To; if ($t) { (Pattern $t ([System.Windows.Automation.ValuePattern])).SetValue('') } }
+# Opens Phone Link's new message, refusing one that already holds recipients, a search, text, or pictures someone put there.
+function Open-NewMessage([string]$why) {
+  if (-not (Get-To)) { (Pattern ($win.FindFirst($Scope::Descendants, (ById 'NewMessageButton'))) ([System.Windows.Automation.InvokePattern])).Invoke() }
+  [void](Wait-Step { Get-To } 5 'open a new message')
+  $i = Get-Input
+  $staged = $win.FindFirst($Scope::Descendants, (ById 'ImagePreviewScrollHost'))
+  if (@(Get-Chips).Count -or (Pattern (Get-To) ([System.Windows.Automation.ValuePattern])).Current.Value -or ($i -and (Pattern $i ([System.Windows.Automation.ValuePattern])).Current.Value) -or $staged) {
+    Fail "Phone Link's new message already holds recipients, text, or pictures, so $why. Finish or clear that message in Phone Link first."
+  }
+}
+# Puts a name or number in the To box and reads the contacts Phone Link suggests, one row per number: the contact's name, then the number
+# and its kind. The list fills in as Phone Link searches, so it is used once two reads agree, and taken as empty after 3 seconds without one.
+# Phone Link searches a number by its digits alone, and finds nothing for one written with + or dashes.
+function Read-Suggestions([string]$query) {
+  (Pattern (Get-To) ([System.Windows.Automation.ValuePattern])).SetValue($(if (Test-Number $query) { Get-Digits $query } else { $query }))
+  $script:lastRows = $null
+  $started = Get-Date
+  $rows = Wait-For {
+    $l = $win.FindFirst($Scope::Descendants, (ById 'SuggestionsList'))
+    $f = @(if ($l) { $l.FindAll($Scope::Children, $itemCond) })
+    $names_ = (@($f | ForEach-Object { Remove-Marks $_.Current.Name }) -join "`n")
+    if ($f.Count -and $names_ -eq $script:lastRows) { , $f }
+    elseif (-not $f.Count -and ((Get-Date) - $started).TotalSeconds -ge 3) { , @('none') }
+    else { $script:lastRows = $names_; Start-Sleep -Milliseconds 100; $null }
+  } 8
+  foreach ($item in @($rows | Where-Object { $_ -isnot [string] })) {
+    $parts = @($item.FindAll($Scope::Descendants, (Cond $AE::ControlTypeProperty $CT::Text)) | ForEach-Object { Remove-Marks $_.Current.Name })
+    if ($parts.Count -ge 2 -and (Get-Digits $parts[1]).Length -ge 3) {
+      $m = [regex]::Match($parts[1], '^(?<number>.*?)\s*\((?<kind>[^)]*)\)$')
+      $number = if ($m.Success) { $m.Groups['number'].Value } else { $parts[1] }
+      $kind = if ($m.Success) { $m.Groups['kind'].Value } else { '' }
+      [pscustomobject]@{ Item = $item; Name = $parts[0]; Number = $number; Kind = $kind }
+    }
+  }
+}
+# A contact fits a number when either number ends with the other's digits, so a country code may be left off, and a name by containing it.
+function Test-ContactFits($contact, [string]$query) {
+  if (Test-Number $query) { $d = Get-Digits $contact.Number; $q = Get-Digits $query; return ($d.EndsWith($q) -or $q.EndsWith($d)) }
+  $contact.Name.IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -ge 0
+}
+# The contacts that fit a name or number. It empties the To box when it is done, even on a failure, and the window goes back to
+# the conversation it showed once the lookups are over.
 function Find-Contacts([string]$query) {
   if (-not $script:returnTo) {
     $i = Get-Input
     $now = if ($i) { Get-InputConversation $i }
     if ($now -and $now.StartsWith('Conversation with ')) {
       $who = $now.Substring($prefix.Length, $now.Length - $prefix.Length - 1)
-      $back = @($script:conversations | Where-Object { $_.Participants -eq $who })
+      $shown = @((Pattern $list ([System.Windows.Automation.SelectionPattern])).Current.GetSelection() | ForEach-Object { (Remove-Marks $_.Current.Name).Replace('. Unread messages.', '.') })
+      $back = @(@($script:conversations | Where-Object { $shown -contains $_.Key }) + @($script:conversations | Where-Object { $_.Participants -eq $who }))
       if ($back.Count) { $script:returnTo = $back[0] }
     }
   }
-  if (-not $win.FindFirst($Scope::Descendants, (ById 'ContactSuggestionsBox'))) {
-    (Pattern ($win.FindFirst($Scope::Descendants, (ById 'NewMessageButton'))) ([System.Windows.Automation.InvokePattern])).Invoke()
-  }
-  $box = Wait-Step { $win.FindFirst($Scope::Descendants, (ById 'ContactSuggestionsBox')) } 5 'open a new message to look up contacts'
-  $to = $box.FindFirst($Scope::Descendants, (Cond $AE::ControlTypeProperty $CT::Edit))
-  $toValue = Pattern $to ([System.Windows.Automation.ValuePattern])
-  $i = Get-Input
-  if (@(Get-Chips).Count -or $toValue.Current.Value -or ($i -and (Pattern $i ([System.Windows.Automation.ValuePattern])).Current.Value)) {
-    Fail "Phone Link's new message already holds recipients or text, so contacts were not looked up. Finish or clear that message in Phone Link first."
-  }
-  # Phone Link searches a number by its digits alone, and finds nothing for one written with + or dashes.
-  $toValue.SetValue($(if (Test-Number $query) { Get-Digits $query } else { $query }))
-  # The list fills in as Phone Link searches, so it is used once two reads 150 milliseconds apart agree, and an empty one after 3 seconds.
-  $script:lastRows = $null
-  $started = Get-Date
-  $rows = Wait-For {
-    $l = $win.FindFirst($Scope::Descendants, (ById 'SuggestionsList'))
-    $f = @(if ($l) { $l.FindAll($Scope::Children, $itemCond) })
-    $names_ = (@($f | ForEach-Object { Clean $_.Current.Name }) -join "`n")
-    if ($f.Count -and $names_ -eq $script:lastRows) { , $f }
-    elseif (-not $f.Count -and ((Get-Date) - $started).TotalSeconds -ge 3) { , @('none') }
-    else { $script:lastRows = $names_; Start-Sleep -Milliseconds 100; $null }
-  } 8
-  $found = @(foreach ($item in @($rows | Where-Object { $_ -isnot [string] })) {
-      $parts = @($item.FindAll($Scope::Descendants, (Cond $AE::ControlTypeProperty $CT::Text)) | ForEach-Object { Clean $_.Current.Name })
-      if ($parts.Count -ge 2 -and (Get-Digits $parts[1]).Length -ge 3) {
-        $m = [regex]::Match($parts[1], '^(?<number>.*?)\s*\((?<kind>[^)]*)\)$')
-        $number = if ($m.Success) { $m.Groups['number'].Value } else { $parts[1] }
-        $kind = if ($m.Success) { $m.Groups['kind'].Value } else { '' }
-        [pscustomobject]@{ Item = $item; Name = $parts[0]; Number = $number; Kind = $kind }
-      }
-    })
-  $toValue.SetValue('')
-  # A contact fits a number by its digits and a name by containing it.
-  $digits = Get-Digits $query
-  if (Test-Number $query) { @($found | Where-Object { $d = Get-Digits $_.Number; $d.EndsWith($digits) -or $digits.EndsWith($d) }) }
-  else { @($found | Where-Object { $_.Name.IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -ge 0 }) }
+  Open-NewMessage 'contacts were not looked up'
+  try { @(Read-Suggestions $query) | Where-Object { Test-ContactFits $_ $query } }
+  finally { Clear-To }
 }
 # After a lookup the window goes back to the conversation it showed before.
 function Restore-View {
@@ -529,7 +577,7 @@ function Resolve-Numbers([string[]]$names) {
     if ((Test-Number $n) -and -not @($script:conversations | Where-Object { $_.People | Where-Object { Test-Person $n $_ } }).Count) {
       $who = @(Find-Contacts $n | ForEach-Object { $_.Name } | Select-Object -Unique)
       if ($who.Count -gt 1) { Fail ("`"$n`" is a number of $($who.Count) contacts:`n  " + ($who -join "`n  ")) }
-      if ($who.Count) { $who[0] } else { $n }
+      if ($who.Count) { $script:exactNames[$who[0]] = $true; $who[0] } else { $n }
     } else { $n }
   }
 }
@@ -540,13 +588,16 @@ $attachCond = ById 'AttachmentsScrollViewer'
 $whenRx = [regex]::new('(?<when>(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{1,2}, \d{4} \d{1,2}:\d{2} [AP]M)(?: - (?<status>[^.]*))?\.', 'RightToLeft')
 $shortRx = [regex]::new('(?<day>\d{1,2}/\d{1,2}/\d{4}) at (?<time>\d{1,2}:\d{2} [AP]M)\.', 'RightToLeft')
 
+# A row's attachment items in their order in the message, by each one's position in the set, since the tree lists them in the order
+# they were built, which changes as the pane scrolls.
+function Get-AttachmentItems($item) {
+  $box = $item.FindFirst($Scope::Descendants, $attachCond)
+  if ($box) { @($box.FindAll($Scope::Descendants, $itemCond)) | Sort-Object { [int]$_.GetCurrentPropertyValue($AE::PositionInSetProperty) } }
+}
 # A row's attachments, each with whether it is a picture and its file name.
 function Get-Attachments($item) {
-  $box = $item.FindFirst($Scope::Descendants, $attachCond)
-  if ($box) {
-    foreach ($a in $box.FindAll($Scope::Descendants, $itemCond)) {
-      [pscustomobject]@{ Image = [bool]$a.FindFirst($Scope::Subtree, $imageCond); Name = Clean $a.Current.Name }
-    }
+  foreach ($a in @(Get-AttachmentItems $item)) {
+    [pscustomobject]@{ Image = [bool]$a.FindFirst($Scope::Subtree, $imageCond); Name = Remove-Marks $a.Current.Name }
   }
 }
 # A row's key is its label with its attachments' file names, since two pictures from one sender in one minute have the same label.
@@ -557,10 +608,11 @@ function Get-RowKey($item, [string]$label) {
 function Read-Row($item, [string]$label) {
   $body = ''
   $b = $item.FindFirst($Scope::Descendants, $bodyCond)
-  if ($b) { $body = (Clean $b.Current.Name).Trim() }
+  if ($b) { $body = (Remove-Marks $b.Current.Name).Trim() }
   $rest = $label.Substring('Message from '.Length)
   $cut = -1
   if ($body) { $cut = $rest.IndexOf('. ' + $body.Split("`n")[0].Trim()) }
+  if ($cut -lt 0) { $s = [regex]::Match($rest, '^(?<who>.*?)\. (?:Image|\d+ attachments?)\. '); if ($s.Success) { $cut = $s.Groups['who'].Length } }
   if ($cut -lt 0) { $cut = $rest.IndexOf('. ') }
   $who = if ($cut -ge 0) { $rest.Substring(0, $cut) } else { $rest }
   $who = $who -replace '\. (Image|\d+ attachments?)$', ''
@@ -573,12 +625,12 @@ function Read-Row($item, [string]$label) {
   $sender = if ($unsent) { 'me (not sent)' } elseif ($own) { 'me' } else { $who }
   [pscustomobject]@{ Time = $time; From = $sender; Own = $own; Unsent = $unsent; Status = $status; Text = $body; Attachments = @(Get-Attachments $item); Pictures = @(); Key = ''; At = 100.0 }
 }
-function Get-Label($m) {
+function Get-Label($m, [bool]$ids = $true) {
   $parts = @()
   if ($m.Text) { $parts += $m.Text }
   if ($m.Attachments.Count) {
     $k = 0
-    $parts += '[' + ((@(foreach ($a in $m.Attachments) { if ($a.Image) { if ($m.Pictures[$k]) { "image $($m.Pictures[$k])" } else { 'image' }; $k++ } else { 'attachment' } })) -join ', ') + ']'
+    $parts += '[' + ((@(foreach ($a in $m.Attachments) { if ($a.Image) { if ($ids -and $m.Pictures[$k]) { "image $($m.Pictures[$k])" } else { 'image' }; $k++ } else { 'attachment' } })) -join ', ') + ']'
   }
   if ($parts.Count) { $parts -join ' ' } else { '[no text]' }
 }
@@ -589,13 +641,13 @@ function Format-Line($m) { "$(Format-Time $m.Time) | $($m.From): " + ((Get-Label
 # Rows found on each step sit above every row found before, so they go in front, keeping the pane's order.
 function Read-Pane($pane, [scriptblock]$enough) {
   $paneScroll = Pattern $pane ([System.Windows.Automation.ScrollPattern])
-  $seen = @{}
+  $seen = New-Set
   $rows = New-Object System.Collections.Generic.List[object]
   $harvest = {
     param([double]$at)
     $new = New-Object System.Collections.Generic.List[object]
     foreach ($item in $pane.FindAll($Scope::Children, $All)) {
-      $label = Clean $item.Current.Name
+      $label = Remove-Marks $item.Current.Name
       if (-not $label.StartsWith('Message from ')) { continue }
       $key = Get-RowKey $item $label
       if ($seen.ContainsKey($key)) { continue }
@@ -626,17 +678,24 @@ function Read-Pane($pane, [scriptblock]$enough) {
     }
     $paneScroll.SetScrollPercent(-1, 100)
   } else { & $harvest 100.0 }
-  # Each picture's id is its minute and its place among the pictures of that minute, counted in the pane's order.
+  # Each picture's id is its minute, its place among the pictures of that minute in the pane's order, and a tag made from its
+  # sender and file name, so a picture is still told apart when another one in its minute leaves the window.
   $perMinute = @{}
   foreach ($m in $rows) {
     $ids = @(foreach ($a in $m.Attachments) {
         if ($a.Image) {
-          if ($m.Time) { $stamp = $m.Time.ToString('yyyyMMdd-HHmm', $us); $perMinute[$stamp] = 1 + [int]$perMinute[$stamp]; "$stamp-$($perMinute[$stamp])" } else { '' }
+          if ($m.Time) { $stamp = $m.Time.ToString('yyyyMMdd-HHmm', $us); $perMinute[$stamp] = 1 + [int]$perMinute[$stamp]; "$stamp-$($perMinute[$stamp])-$(Get-Tag "$(if ($m.Own) { 'me' } else { $m.From })|$($a.Name)")" } else { '' }
         }
       })
     $m.Pictures = $ids
   }
   $rows.ToArray()
+}
+# A 4-digit hex tag of a text, the low bits of its FNV-1a hash.
+function Get-Tag([string]$s) {
+  $h = [uint64]2166136261
+  foreach ($b in [Text.Encoding]::UTF8.GetBytes($s)) { $h = (($h -bxor $b) * 16777619) -band [uint64]4294967295 }
+  '{0:x4}' -f ($h -band 0xFFFF)
 }
 function Get-Oldest($rows) { $t = @($rows | Where-Object { $_.Time } | ForEach-Object { $_.Time } | Sort-Object); if ($t.Count) { $t[0] } else { $null } }
 
@@ -657,7 +716,9 @@ if ($Command -eq 'contact') {
   $results = @(foreach ($q in $people) {
       $fits = @(Find-Contacts $q)
       if (-not $fits.Count) { Restore-View; Fail "no contact in Phone Link matches `"$q`"." }
-      $fits
+      # A number finds the contact it belongs to, and that contact's other numbers come from looking up its name.
+      if (Test-Number $q) { foreach ($name in @($fits | ForEach-Object { $_.Name } | Select-Object -Unique)) { @(Find-Contacts $name) | Where-Object { $_.Name -eq $name } } }
+      else { $fits }
     })
   Restore-View
   $byName = [ordered]@{}
@@ -727,17 +788,19 @@ if ($Command -eq 'send') {
   # -From names that are numbers of saved contacts also stand for those contacts' names.
   $fromAlias = @{}
   foreach ($w in @($fromNames | Where-Object { Test-Number $_ })) { $fromAlias[$w] = @(Resolve-Numbers @($w))[0] }
-  $script:returnTo = $null
 }
 
 if ($Command -eq 'picture') {
   $day = [datetime]::ParseExact($pictureId.Substring(0, 13), 'yyyyMMdd-HHmm', $us)
   $hit = $null
   foreach ($t in $targets) {
-    [void](Open-Conversation $t)
+    [void](Open-Conversation $t); $script:returnTo = $null
     $pane = Wait-Step { Get-MessagePane } 8 "show the conversation's messages"
     $rows = @(Read-Pane $pane { param($r) $o = Get-Oldest $r; $o -and $o -lt $day })
-    $hit = @(foreach ($m in $rows) { for ($k = 0; $k -lt $m.Pictures.Count; $k++) { if ($m.Pictures[$k] -eq $pictureId) { [pscustomobject]@{ Row = $m; Index = $k; Conversation = $t } } } }) | Select-Object -First 1
+    # The picture with this id, or else the one picture of that minute with its tag, whose place moved because another left the window.
+    $tagged = @(foreach ($m in $rows) { for ($k = 0; $k -lt $m.Pictures.Count; $k++) { $id = $m.Pictures[$k]; if ($id -and $id.StartsWith($pictureId.Substring(0, 14)) -and $id.EndsWith($pictureId.Substring($pictureId.Length - 5))) { [pscustomobject]@{ Row = $m; Index = $k; Conversation = $t; Id = $id } } } })
+    $hit = @($tagged | Where-Object { $_.Id -eq $pictureId }) | Select-Object -First 1
+    if (-not $hit -and $tagged.Count -eq 1) { $hit = $tagged[0] }
     if ($hit) { break }
   }
   if (-not $hit) {
@@ -749,10 +812,9 @@ if ($Command -eq 'picture') {
   $paneScroll = Pattern $pane ([System.Windows.Automation.ScrollPattern])
   if ($paneScroll.Current.VerticallyScrollable) { $paneScroll.SetScrollPercent(-1, $hit.Row.At) }
   $item = Wait-Step {
-    foreach ($r in $pane.FindAll($Scope::Children, $All)) { $label = Clean $r.Current.Name; if ($label.StartsWith('Message from ') -and (Get-RowKey $r $label) -eq $hit.Row.Key) { return $r } }
+    foreach ($r in $pane.FindAll($Scope::Children, $All)) { $label = Remove-Marks $r.Current.Name; if ($label.StartsWith('Message from ') -and (Get-RowKey $r $label) -eq $hit.Row.Key) { return $r } }
   } 3 'show the message with the picture again'
-  $box = $item.FindFirst($Scope::Descendants, $attachCond)
-  $images = @($box.FindAll($Scope::Descendants, $itemCond) | Where-Object { $_.FindFirst($Scope::Subtree, $imageCond) })
+  $images = @(Get-AttachmentItems $item | Where-Object { $_.FindFirst($Scope::Subtree, $imageCond) })
   if ($hit.Index -ge $images.Count) { Fail "the message with picture $pictureId changed in Phone Link while it was being found. Run again." }
   $picItem = $images[$hit.Index]
   (Pattern $picItem ([System.Windows.Automation.ScrollItemPattern])).ScrollIntoView()
@@ -770,6 +832,9 @@ if ($Command -eq 'picture') {
   Add-Type -AssemblyName System.Drawing
   $wr = New-Object PhoneTexts.Native+RECT
   [void]$N::GetWindowRect($windowHandle, [ref]$wr)
+  # The crop needs UI Automation and the window's bitmap in the same pixels, which a process that is not DPI aware does not get.
+  $ui = $win.Current.BoundingRectangle
+  if ([math]::Abs($ui.Width - ($wr.Right - $wr.Left)) -gt 2 -or [math]::Abs($ui.Height - ($wr.Bottom - $wr.Top)) -gt 2) { Fail 'the window measured differently in UI Automation and in its bitmap, so the picture could not be cut out.' }
   $bitmap = New-Object System.Drawing.Bitmap ($wr.Right - $wr.Left), ($wr.Bottom - $wr.Top)
   $g = [System.Drawing.Graphics]::FromImage($bitmap)
   $hdc = $g.GetHdc()
@@ -784,12 +849,14 @@ if ($Command -eq 'picture') {
   $safe = ($hit.Conversation.Label -replace '[\\/:*?"<>|]', '_')
   if ($safe.Length -gt 60) { $safe = $safe.Substring(0, 60).TrimEnd() }
   $path = Join-Path $outDir "$safe $pictureId.png"
+  for ($n = 2; Test-Path -LiteralPath $path; $n++) { $path = Join-Path $outDir "$safe $pictureId ($n).png" }
   $picture.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
   $picture.Dispose()
   $from = $hit.Row
   Write-Output $path
-  $part = if ($whole) { '' } else { ' The picture is taller than the window, so this is the part it shows.' }
-  Write-Output "$(Format-Time $from.Time) | $($from.From): a preview at the size Phone Link shows it, $($crop.Width)x$($crop.Height) pixels, not the original file.$part"
+  Write-Output "from $($from.From), $(Format-Time $from.Time)"
+  Write-Output "A preview at the size Phone Link shows it, $($crop.Width)x$($crop.Height) pixels, not the original file."
+  if (-not $whole) { Write-Output 'The picture is taller than the window, so this is the part it shows.' }
   Restore-Window
   exit 0
 }
@@ -799,27 +866,28 @@ if ($Command -eq 'send') {
   $N = Use-Native
   # Phone Link's file picker is a standard Open dialog owned by its window, answered with window messages, with no keystrokes.
   $WM_SETTEXT = 0x000C; $WM_GETTEXT = 0x000D; $WM_COMMAND = 0x0111; $IDOK = 1; $IDCANCEL = 2; $GW_OWNER = 4
-  function Find-Picker {
-    $script:picker = [System.IntPtr]::Zero
+  function Find-Pickers {
+    $script:pickers = New-Object System.Collections.Generic.List[System.IntPtr]
     [void]$N::EnumWindows({ param($h, $l)
         $c = New-Object System.Text.StringBuilder 64; [void]$N::GetClassName($h, $c, 64)
-        if ($c.ToString() -eq '#32770' -and $N::IsWindowVisible($h) -and $N::GetWindow($h, $GW_OWNER) -eq $windowHandle) { $script:picker = $h }
+        if ($c.ToString() -eq '#32770' -and $N::IsWindowVisible($h) -and $N::GetWindow($h, $GW_OWNER) -eq $windowHandle) { $script:pickers.Add($h) }
         $true }, [System.IntPtr]::Zero)
-    if ($script:picker -ne [System.IntPtr]::Zero) { $script:picker }
+    $script:pickers
   }
+  $script:myPicker = [System.IntPtr]::Zero
   # On a failure after typing, the message box is emptied so nothing half-made is left for a later Send.
   # Returns whether the box ended up empty.
   # It touches only the conversation it typed into, and never throws.
   function Clear-Compose {
     $script:composed = $false
     try {
-      $dialog = Find-Picker
-      if ($dialog) {
+      $dialog = $script:myPicker
+      if ($dialog -ne [System.IntPtr]::Zero -and $N::IsWindow($dialog)) {
         [void]$N::PostMessage($dialog, $WM_COMMAND, [System.IntPtr]$IDCANCEL, [System.IntPtr]::Zero)
         if (-not (Wait-For { -not $N::IsWindow($dialog) } 10)) { return $false }
       }
-      if (-not (Test-Recipients)) { return $false }
       for ($k = 0; $k -lt 20; $k++) {
+        if (-not (Test-Recipients)) { return $false }
         $staged = @(Get-Staged)
         if (-not $staged.Count) { break }
         (Pattern $staged[0] ([System.Windows.Automation.InvokePattern])).Invoke()
@@ -837,9 +905,10 @@ if ($Command -eq 'send') {
     $who = $script:recipients -join ', '
     # A new message to people who already have a conversation turns into that conversation.
     if (Get-ConversationInput ([pscustomobject]@{ Participants = $who })) { return $true }
-    # Once text is typed, a new message folds its recipients into the box's label.
+    # Once text is typed, a new message folds its recipients into the box's label. An emptied new message can keep an old label,
+    # so the label counts only after the chips were checked and this run put something in the message.
     $now = @(Get-Chips)
-    if (-not $now.Count) { $i = Get-Input; return [bool]($i -and (Get-InputConversation $i) -eq "New conversation with $who.") }
+    if (-not $now.Count) { $i = Get-Input; return [bool]($script:composedHere -and $i -and (Get-InputConversation $i) -eq "New conversation with $who.") }
     ($now -join "`n") -eq ($script:recipients -join "`n")
   }
   if ($target) {
@@ -847,36 +916,14 @@ if ($Command -eq 'send') {
     $heading = $target.Label
   } else {
     # No conversation has these people yet, so a new message names each one in the To box.
-    (Pattern ($win.FindFirst($Scope::Descendants, (ById 'NewMessageButton'))) ([System.Windows.Automation.InvokePattern])).Invoke()
-    $suggestBox = Wait-Step { $win.FindFirst($Scope::Descendants, (ById 'ContactSuggestionsBox')) } 5 'open a new message'
-    $to = $suggestBox.FindFirst($Scope::Descendants, (Cond $AE::ControlTypeProperty $CT::Edit))
-    if (@(Get-Chips).Count) { Fail "Phone Link's new message already has recipients. Clear it in Phone Link first." }
+    Open-NewMessage 'nothing was typed into it'
+    $suggestBox = $win.FindFirst($Scope::Descendants, (ById 'ContactSuggestionsBox'))
     $script:addingChips = $true
     $chosen = 0
     foreach ($name in $names) {
-      (Pattern $to ([System.Windows.Automation.ValuePattern])).SetValue($name)
-      # The list fills in as Phone Link searches, so it is used once two reads agree.
-      $script:lastNames = ''
-      $items = @(Wait-For {
-          $l = $win.FindFirst($Scope::Descendants, (ById 'SuggestionsList'))
-          if ($l) {
-            $f = @($l.FindAll($Scope::Children, $itemCond))
-            $names_ = (@($f | ForEach-Object { Clean $_.Current.Name }) -join "`n")
-            if ($f.Count -and $names_ -eq $script:lastNames) { , $f } else { $script:lastNames = $names_; Start-Sleep -Milliseconds 100 }
-          }
-        } 6)
-      # A contact suggestion shows the contact's name and then its number with the number's kind.
-      $contacts = @(foreach ($item in $items) {
-          $parts = @($item.FindAll($Scope::Descendants, (Cond $AE::ControlTypeProperty $CT::Text)) | ForEach-Object { Clean $_.Current.Name })
-          if ($parts.Count -ge 2 -and (Get-Digits $parts[1]).Length -ge 7) { [pscustomobject]@{ Item = $item; Name = $parts[0]; Number = $parts[1] } }
-        })
       $digits = Get-Digits $name
       $isNumber = Test-Number $name
-      $fits = @(if ($isNumber) {
-          $contacts | Where-Object { (Get-Digits $_.Number).EndsWith($digits) -or $digits.EndsWith((Get-Digits $_.Number)) }
-        } else {
-          $contacts | Where-Object { $_.Name.IndexOf($name, [StringComparison]::OrdinalIgnoreCase) -ge 0 }
-        })
+      $fits = @(Read-Suggestions $name | Where-Object { (Get-Digits $_.Number).Length -ge 7 -and (Test-ContactFits $_ $name) })
       $expect = $null
       if ($fits.Count -eq 1) { $expect = $fits[0].Name; (Pattern $fits[0].Item ([System.Windows.Automation.InvokePattern])).Invoke() }
       elseif ($fits.Count -gt 1) {
@@ -897,13 +944,25 @@ if ($Command -eq 'send') {
       }
       $script:recipients = $now
     }
-    $script:addingChips = $false
-    $box = Get-Input
     $heading = $script:recipients -join ', '
+    # A new message to contacts who already have a conversation turns into that conversation when text is typed, and drops the text,
+    # so the script opens that conversation instead, found by the contacts' names exactly as the chips show them.
+    $chips = @($script:recipients | Sort-Object)
+    $existing = @($script:conversations | Where-Object { (@($_.People | Sort-Object) -join "`n") -ceq ($chips -join "`n") })
+    if ($existing.Count -gt 1) { Fail ("`"$heading`" has $($existing.Count) conversations. Pass one as threads prints it:`n  " + (($existing | ForEach-Object { $_.Label }) -join "`n  ")) }
+    if ($existing.Count) {
+      Remove-Chips; Clear-To
+      $script:addingChips = $false
+      $target = $existing[0]
+      $box = Open-Conversation $target
+      $heading = $target.Label
+    }
+    $script:addingChips = $false
   }
 
-  $boxValue = Pattern $box ([System.Windows.Automation.ValuePattern])
-  if ($boxValue.Current.Value -or @(Get-Staged).Count) { Fail "Phone Link's message box for this conversation already holds an unsent message. Send or clear it in Phone Link first." }
+  # The message box is found again at each use, since the view can replace it.
+  function Get-BoxText { $i = Get-Input; if ($i) { ((Pattern $i ([System.Windows.Automation.ValuePattern])).Current.Value -replace '\r\n?', "`n") } }
+  if ((Get-BoxText) -or @(Get-Staged).Count) { Fail "Phone Link's message box for this conversation already holds an unsent message. Send or clear it in Phone Link first." }
   $script:check = "Check with read `"$heading`" -From me -Last 3 before sending it again."
 
   # Phone Link takes only so many pictures in one message, and its attach button turns off once the message is full,
@@ -912,7 +971,9 @@ if ($Command -eq 'send') {
   foreach ($f in $files) { $queue.Add($f) }
   $first = $true
   $shownRows = New-Object System.Collections.Generic.List[object]
+  $script:queue = $queue
   while ($first -or $queue.Count) {
+    if (-not $first -and ((Get-BoxText) -or @(Get-Staged).Count -or -not (Test-Recipients))) { Fail 'the conversation or its message box changed in Phone Link between messages.' }
     $script:composed = $true
     $staged = New-Object System.Collections.Generic.List[string]
     while ($queue.Count) {
@@ -930,9 +991,12 @@ if ($Command -eq 'send') {
         try { (Pattern $attachButton ([System.Windows.Automation.TogglePattern])).Toggle() }
         catch [System.Windows.Automation.ElementNotEnabledException] { if ($staged.Count) { break }; Fail "Phone Link's attach button turned off, so no picture could be added." }
       }
+      if (-not (Test-Recipients)) { Fail 'the conversation changed in Phone Link while the message was being made.' }
       $browse = Wait-Step { $win.FindFirst($Scope::Descendants, (ById 'BrowseButton')) } 5 "show 'Browse this PC' under its attach button"
+      $known = @(Find-Pickers)
       (Pattern $browse ([System.Windows.Automation.InvokePattern])).Invoke()
-      $dialog = Wait-Step { Find-Picker } 15 'open its file picker'
+      $dialog = Wait-Step { @(Find-Pickers) | Where-Object { $known -notcontains $_ } | Select-Object -First 1 } 15 'open its file picker'
+      $script:myPicker = $dialog
       $combo = $N::GetDlgItem($dialog, 1148)
       $script:edit = [System.IntPtr]::Zero
       if ($combo -ne [System.IntPtr]::Zero) {
@@ -952,6 +1016,8 @@ if ($Command -eq 'send') {
         [void]$N::PostMessage($dialog, $WM_COMMAND, [System.IntPtr]$IDCANCEL, [System.IntPtr]::Zero)
         Fail "the file picker did not accept `"$file`"."
       }
+      $script:myPicker = [System.IntPtr]::Zero
+      $script:composedHere = $true
       $count = $staged.Count + 1
       [void](Wait-Step { @(Get-Staged).Count -ge $count } 15 "attach `"$file`"")
       $staged.Add($file); $queue.RemoveAt(0)
@@ -961,11 +1027,13 @@ if ($Command -eq 'send') {
     if (-not (Test-Recipients)) { Fail 'the conversation changed in Phone Link while the message was being made.' }
     $thisText = if ($first) { $Text } else { '' }
     if ($thisText) {
-      $boxValue.SetValue($thisText)
-      [void](Wait-Step { ($boxValue.Current.Value -replace '\r\n?', "`n") -eq ($thisText -replace '\r\n?', "`n") } 3 'take the text in its message box')
+      $script:composedHere = $true
+      (Pattern (Get-Input) ([System.Windows.Automation.ValuePattern])).SetValue($thisText)
+      [void](Wait-Step { (Get-BoxText) -eq ($thisText -replace '\r\n?', "`n") } 3 'take the text in its message box')
     }
 
     if ($Draft) {
+      if (-not (Test-Recipients)) { Fail 'the conversation changed in Phone Link while the message was being made.' }
       $script:composed = $false
       $script:minimizedWindow = $null
       Start-Process explorer.exe 'shell:AppsFolder\Microsoft.YourPhone_8wekyb3d8bbwe!App'
@@ -975,14 +1043,16 @@ if ($Command -eq 'send') {
 
     # Messages already showing before Send, so the new one is told apart from older ones with the same text.
     $pane = Get-MessagePane
-    $before = @{}
-    if ($pane) { foreach ($item in $pane.FindAll($Scope::Children, $All)) { $label = Clean $item.Current.Name; $before[(Get-RowKey $item $label)] = $true } }
+    $before = New-Set
+    if ($pane) { $ps = Pattern $pane ([System.Windows.Automation.ScrollPattern]); if ($ps.Current.VerticallyScrollable) { $ps.SetScrollPercent(-1, 100) } }
+    if ($pane) { foreach ($item in $pane.FindAll($Scope::Children, $All)) { $label = Remove-Marks $item.Current.Name; $before[(Get-RowKey $item $label)] = $true } }
     $sendButton = $win.FindFirst($Scope::Descendants, (ById 'SendMessageButton'))
     if (-not $sendButton.Current.IsEnabled) { Fail "Phone Link's Send button is not available for this message." }
     if (-not (Test-Recipients)) { Fail 'the conversation changed in Phone Link before Send.' }
+    if ([string](Get-BoxText) -ne ($thisText -replace '\r\n?', "`n") -or @(Get-Staged).Count -ne $staged.Count) { Fail "Phone Link's message box no longer held the message as it was made, so it was not sent." }
     $sentAt = Get-Minute (Get-Date)
     $parts = @(if ($thisText) { 'the text' }) + @($staged | ForEach-Object { [IO.Path]::GetFileName($_) })
-    $script:unsentParts = @($queue | ForEach-Object { [IO.Path]::GetFileName($_) })
+    $script:currentParts = $parts
     $script:sendPressed = $true
     (Pattern $sendButton ([System.Windows.Automation.InvokePattern])).Invoke()
     $script:composed = $false
@@ -1002,16 +1072,16 @@ if ($Command -eq 'send') {
     $script:hit = $null
     $done = Wait-For {
       $p = Get-MessagePane
-      if ($p) {
+      if ($p -and (Test-Recipients)) {
         $ps = Pattern $p ([System.Windows.Automation.ScrollPattern])
         if ($ps.Current.VerticallyScrollable) { $ps.SetScrollPercent(-1, 100) }
         $new = @(foreach ($item in $p.FindAll($Scope::Children, $All)) {
-            $label = Clean $item.Current.Name
-            if (-not $label.StartsWith('Message from you')) { continue }
+            $label = Remove-Marks $item.Current.Name
+            if (-not $label.StartsWith('Message from ')) { continue }
             $key = Get-RowKey $item $label
             if ($before.ContainsKey($key)) { continue }
             $m = Read-Row $item $label
-            if ($m.Time -and $m.Time -lt $sentAt) { continue }
+            if (-not $m.Own -or -not $m.Time -or $m.Time -lt $sentAt) { continue }
             $m
           })
         $sameText = { param($m) ($m.Text -replace '\r\n?', "`n").Trim() -eq $wantText }
@@ -1064,7 +1134,7 @@ function Test-Sender($m) {
 }
 $firstHeading = $true
 foreach ($target in $targets) {
-  [void](Open-Conversation $target)
+  [void](Open-Conversation $target); $script:returnTo = $null
   $pane = Wait-Step { Get-MessagePane } 8 "show the conversation's messages"
   $rows = @(Read-Pane $pane $enough)
 
@@ -1077,7 +1147,7 @@ foreach ($target in $targets) {
     $known = @($target.People) + @($messages | Where-Object { -not $_.Own } | ForEach-Object { $_.From })
     if (-not ($known | Where-Object { (Test-Person $w $_) -or ($fromAlias[$w] -and (Test-Person $fromAlias[$w] $_)) })) { [Console]::Error.WriteLine("note: no one in `"$($target.Label)`" matches `"$w`".") }
   }
-  $passing = @($inBounds | Where-Object { (-not $fromNames.Count -or (Test-Sender $_)) -and (-not $pattern -or $pattern.IsMatch((Get-Label $_))) })
+  $passing = @($inBounds | Where-Object { (-not $fromNames.Count -or (Test-Sender $_)) -and (-not $pattern -or $pattern.IsMatch((Get-Label $_ $false))) })
   $shown = @(if ($Last -gt 0 -and $passing.Count -gt $Last) { $passing[($passing.Count - $Last)..($passing.Count - 1)] } else { $passing })
 
   if (-not $Json) {
@@ -1092,7 +1162,7 @@ foreach ($target in $targets) {
     } else { Format-Line $m }
   }
   if (-not $Json) {
-    if (-not $script:reachedTop -and -not $sinceAt) { Write-Output "the newest $($shown.Count) messages shown" }
+    if (-not $script:reachedTop -and -not $sinceAt) { Write-Output $(if ($shown.Count -eq 1) { 'the newest message shown' } else { "the newest $($shown.Count) messages shown" }) }
     else {
       $trimmed = if ($shown.Count -lt $passing.Count -and $passing.Count -lt $inBounds.Count) { ", the newest of $($passing.Count) that match" } else { '' }
       Write-Output "$($shown.Count) of $($inBounds.Count) messages shown$trimmed"

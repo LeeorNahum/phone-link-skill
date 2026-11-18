@@ -14,10 +14,15 @@ The skill's script works the Phone Link window through Windows UI Automation, pr
 
 ## Running the script
 
-Needs Phone Link paired with an Android phone, and Windows PowerShell. Run it from the skill's folder, or, without the skill's files on disk, fetch it from this repository and run it:
+Needs Windows 11, Phone Link paired with an Android phone, and Windows PowerShell. Run it from the skill's folder:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File '<skill-root>\scripts\phone-texts.ps1' <command> [options]
+```
+
+Or, without the skill's files on disk, fetch it from this repository and run it, which needs network access:
+
+```powershell
 $s = Join-Path $env:TEMP "phone-texts-$([guid]::NewGuid()).ps1"; Invoke-RestMethod 'https://raw.githubusercontent.com/LeeorNahum/phone-link-skill/main/scripts/phone-texts.ps1' -OutFile $s -ErrorAction Stop; powershell -NoProfile -ExecutionPolicy Bypass -File $s <command> [options]
 ```
 

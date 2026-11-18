@@ -13,14 +13,19 @@ Phone Link shows the paired phone's conversations in its window, and Windows sho
 
 ## Run The Script
 
-Where the skill's files are on disk, run the script from the skill's folder. Where they are not, fetch it from the skill's public repository and run it in one line. Both lines are PowerShell:
+Where the skill's files are on disk, run the script from the skill's folder, in PowerShell:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File '<skill-root>\scripts\phone-texts.ps1' <command> [options]
+```
+
+Where they are not, fetch it from the skill's public repository and run it in one PowerShell line:
+
+```powershell
 $s = Join-Path $env:TEMP "phone-texts-$([guid]::NewGuid()).ps1"; Invoke-RestMethod 'https://raw.githubusercontent.com/LeeorNahum/phone-link-skill/main/scripts/phone-texts.ps1' -OutFile $s -ErrorAction Stop; powershell -NoProfile -ExecutionPolicy Bypass -File $s <command> [options]
 ```
 
-Searching the disk for the script instead can take minutes. It opens Phone Link when it is closed and needs no foreground window. A minimized window is restored without focus and minimized again when the script is done, except after `-Draft`.
+Searching the disk for the script instead can take minutes. The script opens Phone Link when it is closed and needs no foreground window. A minimized window is restored without focus and minimized again when the script is done, except after `-Draft`.
 
 | Command | What it does |
 | --- | --- |
@@ -51,21 +56,21 @@ A request to send a text is the go-ahead to send it, unless the user's own instr
 
 - Name the recipients as for `read`. Names or numbers that no conversation has as exactly its people start a new conversation, where each name has to match exactly one contact and a number needs no contact. Name a contact by full name or number, since part of a name that fits one contact sends to it. A name alone never sends to a group the person is in.
 - `-Text` keeps its line breaks. `-Attach` takes full paths of images, and Phone Link sends only `.bmp`, `.dib`, `.gif`, `.jpg`, `.jpeg`, `.pjpeg`, `.png`, `.tif`, `.tiff`, and `.ico`. A photo in the phone's storage folder attaches by its path there. Other files, such as videos and PDFs, cannot be sent from the computer, so copy them onto the phone and leave sending them to the user.
-- Phone Link holds only a few pictures in one message, so more go out as several messages, the text with the first, and `send` prints each. A draft holds one message, so `-Draft` refuses more pictures than that.
-- `send` succeeds only once the conversation shows the message as sent, and prints it under `sent to <participants>`. An `error:` that says to check with `read` came after Send was pressed, so the message may have gone out: check with `read "<participants>" -From me -Last 3` before sending again. An `error:` that lists what was already sent means the messages it names went out and the rest did not. Any other `error:` means nothing was sent.
+- Phone Link holds only so many pictures in one message, often two, so more go out as several messages, the text with the first, and `send` prints each. A draft holds one message, so `-Draft` refuses more pictures than that.
+- `send` succeeds only once the conversation shows the message as sent, and prints it under `sent to <participants>`. An `error:` that says to check with `read` came after Send was pressed, so the message may have gone out: check with `read "<participants>" -From me -Last 3` before sending again. When pictures went out as several messages, the error lists what was sent, what may have been sent, and what was not, and only what was not sent is safe to send again without checking. Any other `error:` means nothing was sent.
 - `send` refuses when the conversation's message box already holds something the user typed, and leaves it as it was.
 
 ## Pictures
 
-`read` prints each picture as `[image <id>]`, and `picture` with the same conversation and that id saves it as a PNG and prints the path, then its sender and time. Open the file to see it. The id stays good in later calls, after the window has switched or scrolled, for as long as the window holds the message.
+`read` prints each picture as `[image <id>]`, and `picture` with the same conversation and that id saves it as a PNG and prints the path, then `from <sender>, <time>`, then that the file is a preview and its size. Open the file to see it. The id stays good in later calls, after the window has switched or scrolled, for as long as the window holds the message.
 
 - Lean toward looking. Open a picture in a conversation the task is about when it may matter, such as one sent to the user, a reply to something asked, or anything the user would want to know, and skip one only when it plainly does not matter.
 - The saved file is a preview, the picture at the size the window shows it, so fine print may not be legible. The full-size picture is on the phone.
-- Saved pictures go in a `phone-link` folder in the system temp folder, and the script deletes those older than a day, so leave them. `-Out <folder>` saves into a folder of your choice instead, to keep the picture or send it on.
+- Saved pictures go in a `phone-link` folder in the user's temp folder, and the script deletes those older than a day, so leave them. `-Out <folder>` saves into a folder of your choice instead, to keep the picture or send it on.
 
 ## Contacts
 
-`contact` takes a full or partial name, or a number, and prints `<saved name>: <number> (<kind>), ...` for each contact that matches, from Phone Link's contacts, including people never texted. For the people in a group, pass each one's name. It looks the contact up in the new message pane, empties it again, and returns the window to the conversation it showed. It sends nothing.
+`contact` takes a full or partial name, or a number, and prints `<saved name>: <number> (<kind>), ...` for each contact that matches, from Phone Link's contacts, including people never texted. A number prints every number of the contact it belongs to. Two contacts saved under the same name print as one. For the people in a group, pass each one's name. It looks the contact up in the new message pane, empties it again, and returns the window to the conversation it showed. It sends nothing.
 
 ## Photos And Files
 
