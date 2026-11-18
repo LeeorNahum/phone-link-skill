@@ -27,7 +27,8 @@ number also works.
 
 Options:
   -With <name> [<name> ...]
-                         threads: only conversations that include every name. A name with
+                         threads: only conversations that include every name, each a different
+                         person. A name with
                          digits also matches the end of a phone number.
   -Since <when>          read: messages at or after <when>.
   -Until <when>          read: messages up to and including <when>.
@@ -402,22 +403,25 @@ function Test-Person([string]$name, [string]$person) {
 }
 # Includes them all: each name fits a different person.
 function Test-Includes($conversation, [string[]]$names) { Test-Exactly $conversation $names $true }
-# Exactly these people: each name fits a different person, and no one is left over.
+# Exactly these people: each name fits a different person, and no one is left over. Names are matched to people by augmenting paths,
+# which stays quick however much the names overlap.
 function Test-Exactly($conversation, [string[]]$names, [bool]$others = $false) {
   $people = @($conversation.People)
   if ($people.Count -lt $names.Count -or (-not $others -and $people.Count -ne $names.Count)) { return $false }
-  function Match([int]$i, [bool[]]$taken) {
-    if ($i -ge $names.Count) { return $true }
-    for ($j = 0; $j -lt $people.Count; $j++) {
-      if (-not $taken[$j] -and (Test-Person $names[$i] $people[$j])) {
-        $taken[$j] = $true
-        if (Match ($i + 1) $taken) { return $true }
-        $taken[$j] = $false
+  $fits = @(foreach ($n in $names) { , @(for ($j = 0; $j -lt $people.Count; $j++) { if (Test-Person $n $people[$j]) { $j } }) })
+  $owner = New-Object int[] $people.Count
+  for ($j = 0; $j -lt $people.Count; $j++) { $owner[$j] = -1 }
+  function Augment([int]$i, [bool[]]$seen) {
+    foreach ($j in $fits[$i]) {
+      if (-not $seen[$j]) {
+        $seen[$j] = $true
+        if ($owner[$j] -lt 0 -or (Augment $owner[$j] $seen)) { $owner[$j] = $i; return $true }
       }
     }
     return $false
   }
-  Match 0 (New-Object bool[] $people.Count)
+  for ($i = 0; $i -lt $names.Count; $i++) { if (-not (Augment $i (New-Object bool[] $people.Count))) { return $false } }
+  return $true
 }
 # Up to five conversations whose participants share a word with what was asked, for an error that found nothing.
 function Get-Similar([string[]]$names) {
@@ -967,7 +971,7 @@ if ($Command -eq 'send') {
       foreach ($pair in $byNumber) {
         $numbers = @(Read-Suggestions $pair.Name | Where-Object { $_.Name -ceq $pair.Name })
         if ($numbers.Count -ne 1 -or -not (Test-ContactFits $numbers[0] $pair.Number)) {
-          Fail "`"$($pair.Name)`" already has a conversation, and Phone Link would send in it, which may use another of the contact's numbers than the one given. Send by the contact's name to use that conversation, or ask the user to send from the phone."
+          Fail "`"$($pair.Name)`" already has a conversation, and Phone Link would send in it, so the number given may not be the one it uses. Tell the user, who can send from the phone or agree to that conversation, which a send by the contact's name uses."
         }
       }
       Remove-Chips; Clear-To
