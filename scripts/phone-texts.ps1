@@ -971,7 +971,7 @@ if ($Command -eq 'send') {
       foreach ($pair in $byNumber) {
         $numbers = @(Read-Suggestions $pair.Name | Where-Object { $_.Name -ceq $pair.Name })
         if ($numbers.Count -ne 1 -or -not (Test-ContactFits $numbers[0] $pair.Number)) {
-          Fail "`"$($pair.Name)`" already has a conversation, and Phone Link would send in it, so the number given may not be the one it uses. Tell the user, who can send from the phone or agree to that conversation, which a send by the contact's name uses."
+          Fail "`"$($pair.Name)`" already has a conversation, and Phone Link would send in it, so the number given may not be the one it uses. Tell the user. They can send from the phone, or agree to sending by the contact's name, which uses that conversation."
         }
       }
       Remove-Chips; Clear-To
