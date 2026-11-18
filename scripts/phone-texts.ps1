@@ -103,10 +103,8 @@ function Fail([string]$message) {
       if ($unsent.Count) { $message += " Not sent: $($unsent -join ', ')." }
     }
     elseif (-not $script:sendPressed -and $message -notmatch 'Nothing was sent') {
-      # The note goes on the error's first line, after its first sentence when a list of candidates follows.
-      $cut = $message.IndexOf("`n")
-      if ($cut -lt 0) { $message += ' Nothing was sent.' }
-      else { $dot = $message.IndexOf('. '); if ($dot -lt 0 -or $dot -gt $cut) { $dot = $cut - 1 }; $message = $message.Insert($dot + 1, ' Nothing was sent.') }
+      # After a list of candidates the note gets a line of its own.
+      if ($message.Contains("`n")) { $message += "`nNothing was sent." } else { $message += ' Nothing was sent.' }
     }
   }
   if ($script:returnTo) { $back = $script:returnTo; $script:returnTo = $null; $script:inRestore = $true; try { [void](Open-Conversation $back) } catch { }; $script:inRestore = $false }
@@ -397,19 +395,17 @@ $minDigits = if ($Command -eq 'send') { 7 } else { 3 }
 # a leading marker, fits only itself.
 $exactMark = [string][char]1
 function Test-Person([string]$name, [string]$person) {
-  if ($name.StartsWith($exactMark)) { return $person -ceq $name.Substring(1) }
+  if ($name.StartsWith($exactMark)) { return [string]::Equals($person, $name.Substring(1), [StringComparison]::Ordinal) }
   $d = Get-Digits $name
   if ($d -and $name -notmatch '\p{L}') { return ($d.Length -ge $minDigits -and (Get-Digits $person).EndsWith($d)) }
   $person.IndexOf($name, [StringComparison]::OrdinalIgnoreCase) -ge 0
 }
-function Test-Includes($conversation, [string[]]$names) {
-  foreach ($n in $names) { if (-not ($conversation.People | Where-Object { Test-Person $n $_ })) { return $false } }
-  return $true
-}
+# Includes them all: each name fits a different person.
+function Test-Includes($conversation, [string[]]$names) { Test-Exactly $conversation $names $true }
 # Exactly these people: each name fits a different person, and no one is left over.
-function Test-Exactly($conversation, [string[]]$names) {
+function Test-Exactly($conversation, [string[]]$names, [bool]$others = $false) {
   $people = @($conversation.People)
-  if ($people.Count -ne $names.Count) { return $false }
+  if ($people.Count -lt $names.Count -or (-not $others -and $people.Count -ne $names.Count)) { return $false }
   function Match([int]$i, [bool[]]$taken) {
     if ($i -ge $names.Count) { return $true }
     for ($j = 0; $j -lt $people.Count; $j++) {
@@ -729,8 +725,8 @@ if ($Command -eq 'contact') {
       # A number finds the contact it belongs to, and that contact's other numbers come from looking up its name.
       if (Test-Number $q) {
         foreach ($name in @($fits | ForEach-Object { $_.Name } | Select-Object -Unique)) {
-          $all = @(Find-Contacts $name | Where-Object { $_.Name -ceq $name })
-          if ($all.Count) { $all } else { $fits | Where-Object { $_.Name -ceq $name } }
+          $fits | Where-Object { $_.Name -ceq $name }
+          Find-Contacts $name | Where-Object { $_.Name -ceq $name }
         }
       }
       else { $fits }
@@ -827,7 +823,7 @@ if ($Command -eq 'picture') {
   $paneScroll = Pattern $pane ([System.Windows.Automation.ScrollPattern])
   if ($paneScroll.Current.VerticallyScrollable) { $paneScroll.SetScrollPercent(-1, $hit.Row.At) }
   $item = Wait-Step {
-    foreach ($r in $pane.FindAll($Scope::Children, $All)) { $label = Remove-Marks $r.Current.Name; if ($label.StartsWith('Message from ') -and (Get-RowKey $r $label) -ceq $hit.Row.Key) { return $r } }
+    foreach ($r in $pane.FindAll($Scope::Children, $All)) { $label = Remove-Marks $r.Current.Name; if ($label.StartsWith('Message from ') -and [string]::Equals((Get-RowKey $r $label), $hit.Row.Key, [StringComparison]::Ordinal)) { return $r } }
   } 3 'show the message with the picture again'
   $images = @(Get-AttachmentItems $item | Where-Object { $_.FindFirst($Scope::Subtree, $imageCond) })
   if ($hit.Index -ge $images.Count) { Fail "the message with picture $pictureId changed in Phone Link while it was being found. Run again." }
@@ -941,7 +937,7 @@ if ($Command -eq 'send') {
       $isNumber = Test-Number $name
       $fits = @(Read-Suggestions $name | Where-Object { (Get-Digits $_.Number).Length -ge 7 -and (Test-ContactFits $_ $name) })
       $expect = $null
-      if ($fits.Count -eq 1) { $expect = $fits[0].Name; if ($isNumber) { $byNumber += $expect }; (Pattern $fits[0].Item ([System.Windows.Automation.InvokePattern])).Invoke() }
+      if ($fits.Count -eq 1) { $expect = $fits[0].Name; if ($isNumber) { $byNumber += [pscustomobject]@{ Name = $expect; Number = $name } }; (Pattern $fits[0].Item ([System.Windows.Automation.InvokePattern])).Invoke() }
       elseif ($fits.Count -gt 1) {
         Fail ("`"$name`" fits $($fits.Count) contacts. Pass the number instead:`n  " + (($fits | ForEach-Object { "$($_.Name), $($_.Number)" }) -join "`n  "))
       } elseif ($isNumber) {
@@ -968,9 +964,11 @@ if ($Command -eq 'send') {
     if ($existing.Count -gt 1) { Fail ("`"$heading`" has $($existing.Count) conversations. Pass one as threads prints it:`n  " + (($existing | ForEach-Object { $_.Label }) -join "`n  ")) }
     if ($existing.Count) {
       # That conversation may be with another of a contact's numbers, so a contact named by a number must have only that one.
-      foreach ($who in $byNumber) {
-        $numbers = @(Read-Suggestions $who | Where-Object { $_.Name -ceq $who })
-        if ($numbers.Count -gt 1) { Fail "`"$who`" has $($numbers.Count) numbers and a conversation in Phone Link, which a new message turns into, so the number given may not be the one it uses. Send by the name to use that conversation, or send from the phone." }
+      foreach ($pair in $byNumber) {
+        $numbers = @(Read-Suggestions $pair.Name | Where-Object { $_.Name -ceq $pair.Name })
+        if ($numbers.Count -ne 1 -or -not (Test-ContactFits $numbers[0] $pair.Number)) {
+          Fail "`"$($pair.Name)`" already has a conversation, and Phone Link would send in it, which may use another of the contact's numbers than the one given. Send by the contact's name to use that conversation, or ask the user to send from the phone."
+        }
       }
       Remove-Chips; Clear-To
       $script:addingChips = $false
@@ -1125,6 +1123,7 @@ if ($Command -eq 'send') {
     foreach ($m in $done) { $shownRows.Add($m) }
     $script:sendPressed = $false
     $script:sentParts += ($parts -join ', ')
+    $script:currentParts = @(); $script:stagedNow = $null
     $first = $false
   }
   Write-Output "sent to $heading"
