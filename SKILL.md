@@ -1,10 +1,10 @@
 ---
 name: "phone-link"
 description: "Use only when the agent is running on the user's own Windows computer where Microsoft Phone Link is paired with their Android phone, and the task needs something on that phone: reading texts (catching up on a group text, finding what someone texted, checking for new messages from named people, matching a conversation to its participants), sending or drafting a text or a picture, finding photos, screenshots, downloads, or recordings, or copying a file onto the phone. Reads and sends text and chat messages through the Phone Link window with a script, and reads the phone's storage through File Explorer's mobile device folder. Not for other chat apps, and not for an agent running in a cloud, a browser, a remote sandbox, or any other machine, since the texts and files reach only that computer."
-compatibility: "Windows 11 with Microsoft Phone Link paired to an Android phone, Windows PowerShell, and the phone shown in File Explorer for its files. An iPhone pairing shows no group texts and no messages sent from the phone, so it holds too little to use."
+compatibility: "Windows 11 with Microsoft Phone Link paired to an Android phone, Windows PowerShell, and the phone shown in File Explorer for its files."
 metadata:
   author: "Leeor Nahum"
-  version: "4.0.0"
+  version: "4.0.1"
 ---
 
 # Phone Link
